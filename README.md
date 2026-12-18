@@ -1,65 +1,75 @@
-# AfyaPlus AI Capstone — Week 2
-## Enterprise-Grade RAG-Powered Agent System
+# AfyaPlus Enterprise-Grade RAG-Powered Agent System (Week 2 Capstone)
 
-A self-contained capstone consolidating Week 2: LangChain orchestration, message
-history, chains, custom tools with defensive validation, a ReAct agent with
-stateful memory, Retrieval-Augmented Generation over a knowledge-manual directory,
-and PII masking/de-masking middleware compliant with the Kenya Data Protection Act
-(2019).
+## Overview
 
-This project assembles an orchestrated, tool-using, document-grounded agent with
-enterprise safety: raw input flows through PII masking, a LangChain orchestration
-core, a functional tool space, and a grounded knowledge pipeline to a final
-de-masked answer.
+An audit-ready medical insurance, compliance, and clinical routing agent for AfyaPlus Health. Raw patient/staff inputs pass through Kenyan PII masking middleware, a LangGraph ReAct orchestration core with stateful conversation memory, typed `@tool` functions with defensive validation, a grounded **LlamaIndex** compliance knowledge vault (`knowledge/`), and a compliance de-masking output layer.
 
-### What's inside
+## Architecture
+
+```text
+Raw Input
+  └─▶ Privacy-Masking Middleware (pii_masking.py — Kenya DPA 2019)
+        [Masks +2547..., +2541..., 07..., 01..., and emails -> [PHONE_1], [EMAIL_2]]
+        └─▶ LangGraph ReAct Agent (react_agent.py + MemorySaver stateful history)
+              ├── Tool Space (tools.py): stock, escalation, booking, calculate_medication_volume, calculate_bmi
+              └── Grounded LlamaIndex Knowledge Vault (rag.py):
+                    SimpleDirectoryReader -> SentenceSplitter(256, 30) -> VectorStoreIndex -> afyaplus_knowledge_search
+              └─▶ Compliance De-masking Output Layer (pii.demask)
+                    [Re-injects original credentials only into final presented text]
+```
+
+## Project Structure
 
 | File | Purpose |
-|------|---------|
-| `llm.py` | Builds a LangChain `ChatOpenAI` for Token Harbor/OpenRouter |
-| `tools.py` | Custom AfyaPlus tools: stock, appointments, escalation **+ clinical-math tools** (`calculate_medication_volume`, `calculate_bmi`) with try-except validation |
-| `chains.py` | Sequential chain + router chain (Lab 3–4) |
-| `memory_chat.py` | Chat history / agent memory (Lab 2, Lab 7) |
-| `react_agent.py` | ReAct agent with stateful conversation memory (Lab 5–6) |
-| `rag.py` | Grounded knowledge pipeline: parses/chunks the `knowledge/` directory, embeds it, and exposes the index as the `afyaplus_knowledge_search` retriever tool, with citations |
-| `pii_masking.py` | Kenyan PII masking / de-masking middleware (DPA 2019) |
-| `main.py` | Full pipeline: mask PII -> agent -> de-mask output |
-| `knowledge/` | Guideline manuals (referral, appointments, lockout) parsed into the vector index |
+|---|---|
+| `llm.py` | LangChain `ChatOpenAI` builder (**DeepSeek V4.1 Flash** via Token Harbor, **NVIDIA Nemotron** via OpenRouter fallback) |
+| `pii_masking.py` | Reversible Kenyan PII masking/de-masking middleware compliant with Kenya Data Protection Act (2019) |
+| `rag.py` | Grounded LlamaIndex pipeline (`SimpleDirectoryReader` + `SentenceSplitter` + `VectorStoreIndex` + local L2 embeddings) exposed as `@tool afyaplus_knowledge_search` |
+| `tools.py` | Typed `@tool` functions with docstrings and `try/except` validation (`check_clinic_stock`, `escalate_to_provider`, `book_appointment`, `calculate_medication_volume`, `calculate_bmi`) |
+| `chains.py` | Sequential normalisation chain + specialist router chain |
+| `memory_chat.py` | Multi-turn conversation history demonstration |
+| `react_agent.py` | ReAct agent wired with `MemorySaver` checkpointer and `recursion_limit=8` |
+| `main.py` | End-to-end pipeline: mask PII -> ReAct agent -> de-mask output |
+| `knowledge/` | Local SOP manuals (`appointments.md`, `lockout_procedure.md`, `referral_policy.md`) |
 
-### Setup
+## Token Management & Compliance Guardrails
+
+- **Token Management:** Grounded LlamaIndex indexing uses deterministic local L2-normalised embeddings (`LocalClinicalEmbedding`, 0 embedding API cost); `SentenceSplitter(chunk_size=256, chunk_overlap=30)` keeps retrieved context concise; `build_llm()` caps completions at `max_tokens=350`; and `react_agent.py` enforces `recursion_limit=8`.
+- **Kenya Data Protection Act (2019) Compliance:** Kenyan phone numbers (`+2547...`, `+2541...`, `07...`, `01...`) and email addresses are stripped before any prompt reaches external LLM APIs and re-injected strictly in the final local output layer.
+
+## Setup & Run
 
 ```bash
-cd capstone-week2
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env      # paste your keys
+copy .env.example .env    # Add TOKENHARBOR_API_KEY and/or OPENROUTER_API_KEY
+
+python pii_masking.py     # Verify reversible Kenyan PII masking
+python rag.py             # Test grounded LlamaIndex retrieval + citation
+python main.py            # Run end-to-end RAG + PII + Clinical Math + Memory demo
 ```
 
-### Run
+## Verified Pipeline Output (`python main.py`)
 
-```bash
-python memory_chat.py
-python react_agent.py "How much amoxicillin is in stock? Should I escalate?"
-python rag.py "What is the referral policy for a persistent cough?"
-python main.py              # demonstrates PII masking + de-masking
+```text
+=== AfyaPlus Week 2 Capstone: Enterprise RAG-Powered Agent ===
+
+[Scenario 1 - RAG + Stock Tool]
+Q: Should a two-week dry cough with fever be escalated, and do we have amoxicillin in stock?
+A: Escalation: Yes — per the Referral Policy, a persistent cough lasting more than 14 days
+with fever requires a mandatory referral to respiratory clinical testing. Referrals are logged
+under Queue Escalation and reviewed every 15 minutes.
+Amoxicillin stock: 0 units — currently backordered.
+
+[Scenario 2 - DPA 2019 PII Masking/De-Masking + Clinical Math + Booking]
+[PII] Masked input -> Contact [EMAIL_3] or [PHONE_1] (alt [PHONE_2]). Calculate the medication
+volume for a 20 kg child at 15 mg/kg with 50 mg/mL suspension, and confirm the appointment booking link for Kisumu.
+A: Total dose: 300 mg (15 mg/kg x 20 kg) -> Volume to draw up: 6.00 mL at 50 mg/mL.
+Kisumu appointment booking link: https://afyaplus.health/book?county=Kisumu
+(Original contact details nurse.kenya@example.com, +254 712 345 678, 0110234567 restored locally by pii.demask())
+
+[Scenario 3 - Stateful Multi-Turn Memory]
+Q: What county did I just ask about, and what was the calculated volume in mL?
+A: You asked about Kisumu county, and the calculated volume was 6.00 mL (300 mg total at 50 mg/mL).
 ```
-
-### Architecture (per the capstone notes)
-
-Raw input -> **PII masking middleware** (flags Kenyan phone/email, swaps for tokens)
--> **LangChain orchestration core** (ReAct agent + message history memory)
--> **Functional tool space** (clinical stock/escalation/appointment tools with try-except)
--> **Grounded knowledge pipeline** (knowledge-manual directory, semantic chunking, citations)
--> **Compliance de-masking output layer** (re-injects original credentials before presentation)
-
-### Compliance
-
-- PII (phone numbers, emails) is masked before any data reaches the model.
-- Original credentials are re-injected only into the final presented output.
-- Aligns with the Kenya Data Protection Act (2019) data-minimisation principle.
-
-### Provider
-
-**Token Harbor (DeepSeek V4.1 Flash)** to avoid rate limits; falls back to
-**OpenRouter**. See `llm.py`.
