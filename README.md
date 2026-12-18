@@ -1,11 +1,6 @@
-# AfyaPlus AI Capstone — Week 2
 ## Enterprise-Grade RAG-Powered Agent System
 
-A self-contained capstone consolidating Week 2: LangChain orchestration, message
-history, chains, custom tools with defensive validation, a ReAct agent with
-stateful memory, Retrieval-Augmented Generation over a knowledge-manual directory,
-and PII masking/de-masking middleware compliant with the Kenya Data Protection Act
-(2019).
+This project contains: LangChain orchestration, message history, chains, custom tools with defensive validation, a ReAct agent with stateful memory, Retrieval-Augmented Generation over a knowledge-manual directory, and PII masking/de-masking middleware compliant with the Kenya Data Protection Act (2019).
 
 This project assembles an orchestrated, tool-using, document-grounded agent with
 enterprise safety: raw input flows through PII masking, a LangChain orchestration
