@@ -1,140 +1,105 @@
-# rag.py - Grounded Llamaindex-style knowledge pipeline over the knowledge/ directory.
-# Parses local guideline files, chunks them semantically, embeds them into a vector
-# index, and wraps the index as a LangChain retriever tool the agent can call.
+# rag.py - Grounded LlamaIndex knowledge pipeline over the knowledge/ directory.
+# Parses local guideline manuals with SimpleDirectoryReader, segments semantically
+# using SentenceSplitter, embeds into a LlamaIndex VectorStoreIndex, and wraps
+# the retriever as a LangChain @tool with source citations.
+import hashlib
+import math
 import os
-import glob
+import re
 from typing import List
-from langchain_core.documents import Document
-from langchain_core.vectorstores import InMemoryVectorStore
-from langchain_core.embeddings import Embeddings
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 from langchain_core.tools import tool
+from llama_index.core import SimpleDirectoryReader, VectorStoreIndex
+from llama_index.core.embeddings import BaseEmbedding
+from llama_index.core.node_parser import SentenceSplitter
 from llm import build_llm, has_provider
 
-KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "knowledge")
-
-# Fallback knowledge used only if the knowledge/ directory is empty or missing.
-KNOWLEDGE = {
-    "referral_policy": (
-        "A persistent cough lasting more than 14 days with fever requires a mandatory "
-        "referral to respiratory clinical testing. Referrals are logged under Queue "
-        "Escalation and reviewed every 15 minutes."
-    ),
-    "missed_appointment": (
-        "Missed appointments can be rebooked within 14 days without penalty through "
-        "My Appointments. After 14 days the booking expires and a new referral code "
-        "is required from the reviewing clinician."
-    ),
-    "lockout_procedure": (
-        "For a staff system lockout: verify identity against the duty roster, raise a "
-        "lockout ticket in the admin console, and have the facility administrator reset "
-        "credentials. Credentials must never be shared as a workaround."
-    ),
-}
+KNOWLEDGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge")
 
 
-class SimpleEmbeddings(Embeddings):
-    """Deterministic bag-of-words embeddings over a shared vocabulary.
-    No API key, no cost — good enough for a small, curated knowledge base."""
+class LocalClinicalEmbedding(BaseEmbedding):
+    """Deterministic local L2-normalised hashed bag-of-words embedding for LlamaIndex.
+    Zero API cost and works fully offline while supporting semantic overlap retrieval."""
 
-    def __init__(self, vocab=None):
-        self.vocab = vocab or {}
-        self.dim = len(self.vocab)
+    dim: int = 512
 
     @staticmethod
-    def _tokenise(text: str):
-        return [t.strip(".,;:!?()[]").lower() for t in text.split() if t.strip()]
+    def _tokens(text: str) -> List[str]:
+        words = re.findall(r"[a-z0-9]+", text.lower())
+        bigrams = [f"{a}_{b}" for a, b in zip(words, words[1:])]
+        return words + bigrams
 
-    def fit(self, texts):
-        """Build a vocabulary from the corpus, then documents can be embedded."""
-        words = set()
-        for t in texts:
-            words.update(self._tokenise(t))
-        self.vocab = {w: i for i, w in enumerate(sorted(words))}
-        self.dim = len(self.vocab)
-        return self
-
-    def _embed(self, text: str):
+    def _embed(self, text: str) -> List[float]:
         vec = [0.0] * self.dim
-        for token in self._tokenise(text):
-            if token in self.vocab:
-                vec[self.vocab[token]] += 1.0
-        norm = sum(v * v for v in vec) ** 0.5 or 1.0
+        for tok in self._tokens(text):
+            digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest()
+            idx = int.from_bytes(digest, "little") % self.dim
+            vec[idx] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         return [v / norm for v in vec]
 
-    def embed_documents(self, texts):
-        return [self._embed(t) for t in texts]
+    def _get_query_embedding(self, query: str) -> List[float]:
+        return self._embed(query)
 
-    def embed_query(self, text):
+    def _get_text_embedding(self, text: str) -> List[float]:
+        return self._embed(text)
+
+    async def _aget_query_embedding(self, query: str) -> List[float]:
+        return self._embed(query)
+
+    async def _aget_text_embedding(self, text: str) -> List[float]:
         return self._embed(text)
 
 
-def _chunk_markdown(text: str, source: str, max_chars: int = 400) -> List[Document]:
-    """Semantic-ish chunking: split a document on blank lines (paragraphs) and
-    merge small paragraphs up to max_chars so each chunk is a coherent passage."""
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-    chunks, buffer = [], ""
-    for para in paragraphs:
-        if buffer and len(buffer) + len(para) + 2 > max_chars:
-            chunks.append(buffer.strip())
-            buffer = para
-        else:
-            buffer = (buffer + "\n\n" + para).strip() if buffer else para
-    if buffer:
-        chunks.append(buffer.strip())
-    return [Document(page_content=c, metadata={"source": source}) for c in chunks]
+_INDEX_CACHE = None
 
 
-def load_knowledge_documents() -> List[Document]:
-    """Parse every .md/.txt file in the knowledge-manual directory and chunk it."""
-    docs: List[Document] = []
-    paths = sorted(glob.glob(os.path.join(KNOWLEDGE_DIR, "*.md")) +
-                   glob.glob(os.path.join(KNOWLEDGE_DIR, "*.txt")))
-    for path in paths:
-        source = os.path.splitext(os.path.basename(path))[0]
-        with open(path, encoding="utf-8") as f:
-            docs.extend(_chunk_markdown(f.read(), source))
-    if not docs:  # fall back to the inline knowledge if the directory is empty
-        docs = [Document(page_content=text, metadata={"source": key})
-                for key, text in KNOWLEDGE.items()]
-    return docs
-
-
-def build_retriever(k: int = 3):
-    """Build the grounded vector index and return a retriever over the chunks."""
-    docs = load_knowledge_documents()
-    embeddings = SimpleEmbeddings().fit([d.page_content for d in docs])
-    store = InMemoryVectorStore(embeddings)
-    store.add_documents(docs)
-    return store.as_retriever(search_kwargs={"k": k})
+def build_llamaindex_retriever(k: int = 3):
+    """Load knowledge/ manuals via SimpleDirectoryReader, split semantically, and index."""
+    global _INDEX_CACHE
+    if _INDEX_CACHE is None:
+        reader = SimpleDirectoryReader(KNOWLEDGE_DIR, required_exts=[".md", ".txt"])
+        documents = reader.load_data()
+        splitter = SentenceSplitter(chunk_size=256, chunk_overlap=30)
+        nodes = splitter.get_nodes_from_documents(documents)
+        embed_model = LocalClinicalEmbedding()
+        _INDEX_CACHE = VectorStoreIndex(nodes, embed_model=embed_model)
+    return _INDEX_CACHE.as_retriever(similarity_top_k=k)
 
 
 @tool
 def afyaplus_knowledge_search(query: str) -> str:
-    """Search the AfyaPlus compliance knowledge vault for grounded policy guidance.
+    """Search the AfyaPlus LlamaIndex compliance knowledge vault for grounded policy guidance.
 
-    Use this retrieval tool for any question about referral policy, appointments,
-    system lockouts, or staff credentials. Returns the most relevant policy
-    passages, each prefixed with its source document in square brackets.
+    Use this retrieval tool for any question about referral policy, missed appointments,
+    system lockouts, or staff credentials. Returns relevant policy passages prefixed
+    with their source filename in square brackets.
     """
     try:
-        retriever = build_retriever()
-        hits = retriever.invoke(query)
-        if not hits:
+        retriever = build_llamaindex_retriever(k=3)
+        nodes = retriever.retrieve(query)
+        if not nodes:
             return "No matching policy found in the knowledge vault."
-        return "\n".join(f"[{d.metadata['source']}] {d.page_content}" for d in hits)
+        out = []
+        for node in nodes:
+            fname = os.path.splitext(node.metadata.get("file_name", "policy"))[0]
+            out.append(f"[{fname}] {node.get_content().strip()}")
+        return "\n".join(out)
     except Exception as exc:  # noqa: BLE001
         return f"Knowledge search failed: {type(exc).__name__}: {exc}"
 
 
 def answer(question: str) -> str:
-    retriever = build_retriever()
-    retrieved = retriever.invoke(question)
-    context = "\n".join(f"[{d.metadata['source']}] {d.page_content}" for d in retrieved)
-
+    retriever = build_llamaindex_retriever(k=3)
+    nodes = retriever.retrieve(question)
+    context = "\n".join(
+        f"[{os.path.splitext(n.metadata.get('file_name', 'policy'))[0]}] {n.get_content().strip()}"
+        for n in nodes
+    )
     if not has_provider():
-        return f"[offline] Retrieved context (no model key):\n{context}"
+        return f"[offline] Retrieved LlamaIndex context:\n{context}"
+
+    from langchain_core.prompts import ChatPromptTemplate
+    from langchain_core.output_parsers import StrOutputParser
 
     prompt = ChatPromptTemplate.from_template(
         "Answer ONLY from the context. Cite each source in square brackets. "
